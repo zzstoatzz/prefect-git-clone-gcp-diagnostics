@@ -94,18 +94,49 @@ def patch_clone_repo_to_surface_stderr() -> None:
     GitRepository._clone_repo = patched
 
 
-def tmp_snapshot(label: str) -> None:
+def _rss_mb() -> int | None:
+    """Resident set size of the current process in MB, or None if unavailable."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        return None
+    return None
+
+
+def _open_fds() -> int | None:
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except Exception:
+        return None
+
+
+def snapshot(label: str) -> None:
+    """Log /tmp usage, process RSS, sys.modules count, and fd count.
+
+    Amith flagged a hypothesis that sys.modules / bytecode references may
+    pin state across iterations even after TemporaryDirectory cleanup, so
+    we track all three cumulative resources each iteration.
+    """
     try:
         usage = shutil.disk_usage("/tmp")
         free_mb = usage.free // (1024 * 1024)
         used_mb = usage.used // (1024 * 1024)
         entries = len(os.listdir("/tmp"))
-        print(
-            f"[{label}] /tmp used={used_mb}MB free={free_mb}MB entries={entries}",
-            flush=True,
-        )
     except Exception as e:
-        print(f"[{label}] snapshot failed: {e}", flush=True)
+        print(f"[{label}] /tmp snapshot failed: {e}", flush=True)
+        return
+    import sys as _sys
+
+    rss = _rss_mb()
+    fds = _open_fds()
+    print(
+        f"[{label}] tmp used={used_mb}MB free={free_mb}MB entries={entries} "
+        f"rss={rss}MB sys.modules={len(_sys.modules)} open_fds={fds}",
+        flush=True,
+    )
 
 
 def _redact_repo_for_log(repo: str) -> str:
@@ -126,11 +157,11 @@ async def load_once(repo: str, entrypoint: str) -> str:
         return f"(post-clone-load-error: {type(e).__name__})"
 
 
-async def run_sequential(n: int, repo: str, entrypoint: str, snapshot: bool) -> int:
+async def run_sequential(n: int, repo: str, entrypoint: str, log_snapshots: bool) -> int:
     successes = 0
     for i in range(n):
-        if snapshot:
-            tmp_snapshot(f"before_{i:02d}")
+        if log_snapshots:
+            snapshot(f"before_{i:02d}")
         t0 = time.monotonic()
         try:
             flow_name = await load_once(repo, entrypoint)
@@ -145,8 +176,8 @@ async def run_sequential(n: int, repo: str, entrypoint: str, snapshot: bool) -> 
                 f"[{i:02d}] FAIL ({time.monotonic() - t0:5.2f}s) {tb}",
                 flush=True,
             )
-        if snapshot:
-            tmp_snapshot(f"after_{i:02d}")
+        if log_snapshots:
+            snapshot(f"after_{i:02d}")
     return successes
 
 
@@ -176,7 +207,7 @@ async def main() -> None:
     entrypoint = os.environ.get("ENTRYPOINT") or ""
     mode = os.environ.get("MODE", "sequential").lower()
     n = int(os.environ.get("N_ITERATIONS", "20"))
-    snapshot = os.environ.get("SNAPSHOT_TMP", "1") == "1"
+    log_snapshots = os.environ.get("SNAPSHOT_TMP", "1") == "1"
 
     if not repo or not entrypoint:
         print(
@@ -189,11 +220,11 @@ async def main() -> None:
 
     print(f"python={sys.version}", flush=True)
     print(f"mode={mode} n={n} repo={_redact_repo_for_log(repo)}", flush=True)
-    print(f"entrypoint={entrypoint} snapshot_tmp={snapshot}", flush=True)
-    tmp_snapshot("start")
+    print(f"entrypoint={entrypoint} snapshot_tmp={log_snapshots}", flush=True)
+    snapshot("start")
 
     if mode == "sequential":
-        successes = await run_sequential(n, repo, entrypoint, snapshot)
+        successes = await run_sequential(n, repo, entrypoint, log_snapshots)
     elif mode == "gather":
         successes = await run_gather(n, repo, entrypoint)
     else:
@@ -201,7 +232,7 @@ async def main() -> None:
         sys.exit(2)
 
     print(f"\n=== summary: {successes}/{n} succeeded ===", flush=True)
-    tmp_snapshot("end")
+    snapshot("end")
     if successes != n:
         sys.exit(1)
 

@@ -26,9 +26,10 @@ Related upstream PRs:
   substrings
 - Runs `Flow.afrom_source` in a configurable pattern (sequential or
   `asyncio.gather`)
-- Logs `/tmp` usage before and after each iteration (entries, used MB,
-  free MB) so you can see whether `TemporaryDirectory` cleanup is actually
-  working
+- Logs per-iteration cumulative state — `/tmp` usage, process RSS,
+  `len(sys.modules)`, and open file descriptor count — so you can tell
+  apart "tmpfs filling up", "memory growing from retained imports", and
+  "file descriptor leak"
 
 Configuration (all env vars):
 
@@ -75,18 +76,37 @@ gcloud logging read \
 
 ## What we're looking for
 
-- If `/tmp` usage grows between iterations → tmpfs exhaustion, bump `--memory`
-- If `/tmp` stays flat but clones start failing after ~N iterations → almost
-  certainly a GitHub secondary rate limit on the PAT, or Cloud NAT egress
-  state. The `[git-stderr]` line will confirm.
-- If the first failure's git stderr contains `HTTP 429` / `secondary rate
-  limit` / `abuse detection` → GitHub rate limiting. Mitigation: slow down,
-  use a GitHub App token, or cache the clone outside `afrom_source`.
-- If it contains `RPC failed` / `early EOF` / `index-pack failed` → transient
-  network at the TCP/HTTPS layer. Retry with backoff; consider a different
+Each iteration prints a line like:
+
+```
+[before_08] tmp used=1MB free=510MB entries=0 rss=182MB sys.modules=1247 open_fds=11
+```
+
+Diagnostic signal:
+
+- **`/tmp` usage grows each iteration** → tmpfs exhaustion (cleanup isn't
+  running). Bump `--memory` while investigating.
+- **`rss` grows each iteration** → memory pressure. One theory: loaded
+  flow modules stay pinned in `sys.modules` even after the tmpdir is
+  removed (the files are gone but module objects / code objects /
+  closures remain referenced). Independent, but worth watching.
+- **`sys.modules` grows each iteration** → same root cause as above.
+  Expected a bit on the first couple of loads; steady growth across
+  many iterations is the flag.
+- **`open_fds` grows each iteration** → fd leak somewhere (less likely
+  but cheap to rule out).
+
+Then, whenever git fails, the `[git-stderr]` line tells you which
+category the failure falls in:
+
+- `HTTP 429` / `secondary rate limit` / `abuse detection` → GitHub rate
+  limiting. Mitigation: slow down, use a GitHub App token, or cache the
+  clone outside `afrom_source`.
+- `RPC failed` / `early EOF` / `index-pack failed` → transient network
+  at the TCP/HTTPS layer. Retry with backoff; consider a different
   egress path.
-- If it contains `Authentication failed` / `repository not found` / etc. →
-  auth or permissions.
+- `Authentication failed` / `repository not found` / `Permission denied`
+  → auth or permissions.
 
 ## Running locally (not in GCP)
 
